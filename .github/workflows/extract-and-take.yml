@@ -1,0 +1,255 @@
+name: Firmware Extractor
+
+# Put this file in your repo at: .github/workflows/firmware-extract.yml
+# Then: Actions tab -> "Firmware Extractor" -> Run workflow
+
+on:
+  workflow_dispatch:
+    inputs:
+      firmware_url:
+        description: "Direct download link (zip, 7z, tar, payload.bin, .img, .new.dat.br ...)"
+        required: true
+        type: string
+      patterns:
+        description: "What you want (comma or new-line separated). Ex: vendor/etc/therm*, system/etc/*.xml, boot.img, vendor"
+        required: true
+        default: "vendor/etc/therm*"
+        type: string
+      free_space:
+        description: "Remove unused preinstalled software on the runner for more disk space"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  extract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Free disk space
+        if: ${{ inputs.free_space }}
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full brotli erofs-utils android-sdk-libsparse-utils \
+            lz4 zip unzip file xxd python3 git curl f2fs-tools
+          # payload.bin extractor
+          url=$(curl -s https://api.github.com/repos/ssut/payload-dumper-go/releases/latest \
+                | grep browser_download_url | grep linux_amd64 | cut -d '"' -f 4 | head -1)
+          curl -L "$url" -o pd.tar.gz
+          mkdir pd && tar -xzf pd.tar.gz -C pd
+          sudo install -m 755 "$(find pd -type f -name payload-dumper-go | head -1)" /usr/local/bin/payload-dumper-go
+          # .dat -> .img
+          curl -L https://raw.githubusercontent.com/xpirt/sdat2img/master/sdat2img.py -o "$HOME/sdat2img.py"
+          # super.img unpacker (best effort)
+          git clone --depth 1 https://github.com/unix3dgforce/lpunpack "$HOME/lpunpack" || true
+
+      - name: Download and unpack firmware
+        env:
+          URL: ${{ inputs.firmware_url }}
+        run: |
+          set -uo pipefail
+          mkdir -p work/src work/images work/out work/mnt
+          cd work
+
+          fname=$(basename "${URL%%\?*}")
+          [ -z "$fname" ] && fname="firmware.bin"
+          echo "Downloading: $fname"
+          curl -L --fail --retry 3 -o "src/$fname" "$URL"
+          ls -lh src
+
+          extract_archive() {
+            echo "Extracting archive: $1"
+            7z x -y -osrc/unpacked "$1" > /dev/null && rm -f "$1"
+          }
+
+          case "${fname,,}" in
+            *.zip|*.7z|*.rar|*.tar|*.tgz|*.tar.gz|*.xz|*.gz)
+              extract_archive "src/$fname"
+              # one more round for archives inside archives
+              find src/unpacked -maxdepth 3 -type f \( -iname '*.zip' -o -iname '*.7z' -o -iname '*.tar' -o -iname '*.tgz' -o -iname '*.tar.gz' \) 2>/dev/null | while read -r a; do
+                extract_archive "$a"
+              done
+              ;;
+          esac
+          df -h / | tail -1
+
+      - name: Convert everything to .img
+        run: |
+          set -uo pipefail
+          cd work
+
+          # 1) payload.bin (A/B OTA)
+          find src -type f -iname 'payload.bin' | while read -r f; do
+            echo "payload.bin -> images"
+            payload-dumper-go -o images "$f" || echo "WARN: payload-dumper-go failed on $f"
+            rm -f "$f"
+          done
+
+          # 2) .new.dat.br -> .new.dat
+          find src -type f -iname '*.new.dat.br' | while read -r f; do
+            echo "brotli: $f"
+            brotli -d -f "$f" -o "${f%.br}" && rm -f "$f"
+          done
+
+          # 3) .new.dat (+ transfer.list) -> .img
+          find src -type f -iname '*.new.dat' | while read -r f; do
+            base="${f%.new.dat}"
+            name=$(basename "$base")
+            tl="$base.transfer.list"
+            if [ ! -f "$tl" ]; then echo "WARN: no transfer list for $f"; continue; fi
+            echo "sdat2img: $name"
+            parts=$(ls "$base".new.dat "$base".new.dat.[0-9]* 2>/dev/null | sort -V)
+            if [ "$(echo "$parts" | wc -l)" -gt 1 ]; then
+              cat $parts > "$base.merged.dat"
+              python3 "$HOME/sdat2img.py" "$tl" "$base.merged.dat" "images/$name.img"
+              rm -f "$base.merged.dat"
+            else
+              python3 "$HOME/sdat2img.py" "$tl" "$f" "images/$name.img"
+            fi
+            rm -f $parts
+          done
+
+          # 4) loose .img files
+          find src -type f -iname '*.img' | while read -r f; do
+            mv -n "$f" images/
+          done
+
+          # 5) sparse -> raw
+          unsparse() {
+            for i in images/*.img; do
+              [ -f "$i" ] || continue
+              if file -b "$i" | grep -qi "sparse"; then
+                echo "simg2img: $i"
+                simg2img "$i" "$i.raw" && mv -f "$i.raw" "$i"
+              fi
+            done
+          }
+          unsparse
+
+          # 6) super.img -> partitions (best effort)
+          if [ -f images/super.img ]; then
+            echo "Unpacking super.img"
+            mkdir -p images/super_out
+            python3 "$HOME/lpunpack/lpunpack.py" images/super.img images/super_out \
+              || python3 "$HOME/lpunpack/lpunpack.py" -o images/super_out images/super.img \
+              || echo "WARN: super.img unpack failed"
+            mv -n images/super_out/*.img images/ 2>/dev/null
+            rm -rf images/super_out images/super.img
+            unsparse
+          fi
+
+          rm -rf src
+          echo "Images found:"
+          ls -lh images
+          df -h / | tail -1
+
+      - name: Collect requested files
+        env:
+          PATTERNS: ${{ inputs.patterns }}
+        run: |
+          set -uo pipefail
+          cd work
+          OUT="$PWD/out"
+
+          # split patterns by comma / new line, trim spaces, drop leading slash
+          mapfile -t PATS < <(echo "$PATTERNS" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s#^/##' | grep -v '^$')
+
+          mkdir -p patlist
+          shopt -s nullglob
+
+          for p in "${PATS[@]}"; do
+            # a) raw image requested (e.g. boot.img, *.img) - only when no slash
+            if [[ "$p" != */* ]]; then
+              raw=( images/$p )
+              if [ ${#raw[@]} -gt 0 ]; then
+                mkdir -p "$OUT/_images"
+                for r in "${raw[@]}"; do echo "raw image: $r"; cp -a "$r" "$OUT/_images/"; done
+                continue
+              fi
+            fi
+            # b) file(s) inside a partition: first folder = partition name
+            part="${p%%/*}"
+            if [[ "$p" == */* ]]; then rel="${p#*/}"; else rel="__ALL__"; fi
+            echo "$rel" >> "patlist/$part.txt"
+          done
+
+          for list in patlist/*.txt; do
+            [ -f "$list" ] || continue
+            part=$(basename "$list" .txt)
+            img=$(ls images/$part.img images/${part}_a.img 2>/dev/null | head -1)
+            if [ -z "$img" ]; then echo "WARN: no image found for partition '$part'"; continue; fi
+
+            M="$PWD/mnt/$part"; mkdir -p "$M"
+            ftype=$(file -b "$img")
+            echo "== $part ($img): $ftype"
+            mounted=0
+            case "$ftype" in
+              *EROFS*)
+                sudo fsck.erofs --extract="$M" "$img" > /dev/null 2>&1 || sudo mount -t erofs -o loop,ro "$img" "$M" ;;
+              *ext2*|*ext3*|*ext4*|*F2FS*|*f2fs*)
+                sudo mount -o loop,ro "$img" "$M" && mounted=1 || { sudo 7z x -y -o"$M" "$img" > /dev/null; } ;;
+              *)
+                sudo mount -o loop,ro "$img" "$M" && mounted=1 || { sudo 7z x -y -o"$M" "$img" > /dev/null; } ;;
+            esac
+            sudo chmod -R a+rX "$M" 2>/dev/null || true
+
+            (
+              cd "$M" || exit 0
+              shopt -s globstar nullglob dotglob
+              while read -r rel; do
+                if [ "$rel" = "__ALL__" ]; then
+                  targets=( * )
+                else
+                  targets=( $rel )
+                  # system-as-root layout: /system/system/...
+                  if [ ${#targets[@]} -eq 0 ] && [ -d system ]; then targets=( system/$rel ); fi
+                fi
+                if [ ${#targets[@]} -eq 0 ]; then echo "  no match: $part/$rel"; continue; fi
+                for t in "${targets[@]}"; do
+                  echo "  + $part/$t"
+                  mkdir -p "$OUT/$part"
+                  sudo cp -a --parents "$t" "$OUT/$part/"
+                done
+              done < "$OLDPWD/$list"
+            )
+
+            sudo umount "$M" 2>/dev/null || true
+            sudo rm -rf "$M"
+            # free space: no need to keep this image anymore
+            rm -f "$img"
+          done
+
+          sudo chown -R "$(id -u):$(id -g)" "$OUT"
+
+      - name: Zip results
+        run: |
+          set -eo pipefail
+          cd work/out
+          if [ -z "$(find . -type f 2>/dev/null | head -1)" ]; then
+            echo "::error::Nothing matched your patterns. Check the log above."
+            exit 1
+          fi
+          find . -type f | sort > _file_list.txt
+          zip -r -9 ../../extracted_files.zip .
+          cd ../..
+          ls -lh extracted_files.zip
+          {
+            echo "### Extracted files"
+            echo '```'
+            cat work/out/_file_list.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: extracted-files
+          path: extracted_files.zip
+          compression-level: 0
+          if-no-files-found: error
