@@ -47,7 +47,7 @@ jobs:
         env:
           URL: ${{ inputs.firmware_url }}
         run: |
-          set -uo pipefail
+          set -u
           mkdir -p work/src work/images work/out work/mnt
           cd work
 
@@ -74,7 +74,7 @@ jobs:
 
       - name: Convert everything to .img
         run: |
-          set -uo pipefail
+          set -u
           cd work
 
           find src -type f -iname 'payload.bin' | while read -r f; do
@@ -94,15 +94,19 @@ jobs:
             tl="$base.transfer.list"
             if [ ! -f "$tl" ]; then echo "WARN: no transfer list for $f"; continue; fi
             echo "sdat2img: $name"
-            parts=$(ls "$base".new.dat "$base".new.dat.[0-9]* 2>/dev/null | sort -V)
-            if [ "$(echo "$parts" | wc -l)" -gt 1 ]; then
-              cat $parts > "$base.merged.dat"
+            parts=( "$f" )
+            for c in "$base".new.dat.[0-9]*; do
+              if [ -f "$c" ]; then parts+=( "$c" ); fi
+            done
+            if [ ${#parts[@]} -gt 1 ]; then
+              mapfile -t parts < <(printf '%s\n' "${parts[@]}" | sort -V)
+              cat "${parts[@]}" > "$base.merged.dat"
               python3 "$HOME/sdat2img.py" "$tl" "$base.merged.dat" "images/$name.img"
               rm -f "$base.merged.dat"
             else
               python3 "$HOME/sdat2img.py" "$tl" "$f" "images/$name.img"
             fi
-            rm -f $parts
+            rm -f "${parts[@]}"
           done
 
           find src -type f -iname '*.img' | while read -r f; do
@@ -140,7 +144,7 @@ jobs:
         env:
           PATTERNS: ${{ inputs.patterns }}
         run: |
-          set -uo pipefail
+          set -u
           cd work
           OUT="$PWD/out"
 
@@ -166,7 +170,10 @@ jobs:
           for list in patlist/*.txt; do
             [ -f "$list" ] || continue
             part=$(basename "$list" .txt)
-            img=$(ls images/$part.img images/${part}_a.img 2>/dev/null | head -1)
+            img=""
+            for c in "images/$part.img" "images/${part}_a.img"; do
+              if [ -f "$c" ]; then img="$c"; break; fi
+            done
             if [ -z "$img" ]; then echo "WARN: no image found for partition '$part'"; continue; fi
 
             M="$PWD/mnt/$part"; mkdir -p "$M"
